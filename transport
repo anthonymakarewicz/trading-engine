@@ -1,0 +1,125 @@
+import fcntl
+import json
+import os
+import re
+from contextlib import contextmanager
+from pathlib import Path
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_atomic(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name("." + path.name)
+    with temporary.open("wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+    temporary.replace(path)
+    sync_directory(path.parent)
+
+
+@contextmanager
+def process_lock(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as file:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+class Transport:
+    def __init__(self, root, name):
+        if not re.fullmatch("[A-Z0-9]{1,16}", name):
+            raise ValueError(f"Invalid session name {name}")
+        self.folder = Path(root) / "sessions" / name
+        self.inbox = self.folder / "in"
+        self.outbox = self.folder / "out"
+        self.last_listing = None
+
+    def create(self):
+        for folder in (self.inbox, self.outbox):
+            folder.mkdir(parents=True, exist_ok=True)
+
+    def lock_client(self):
+        return process_lock(self.folder / ".client.lock")
+
+    def incoming(self):
+        for path in sorted(self.inbox.iterdir()):
+            if re.fullmatch(r"[0-9]{9}\.fix", path.name):
+                yield path.name, path.read_bytes()
+
+    def remove_incoming(self, filename):
+        (self.inbox / filename).unlink()
+        sync_directory(self.inbox)
+
+    def publish_request(self, number, raw):
+        write_atomic(self.inbox / f"{number:09d}.fix", raw)
+
+    def publish_answer(self, number, raw):
+        path = self.outbox / f"{number:09d}.fix"
+        if path.exists():
+            if path.read_bytes() != raw:
+                raise ValueError(f"Replay differs from {path}")
+            return
+        write_atomic(path, raw)
+
+    def answers(self, number):
+        # Usually the next file can be opened by name. Scan a changed
+        # directory only to distinguish an empty queue from a sequence gap.
+        revision = self.outbox.stat().st_mtime_ns
+        while True:
+            path = self.outbox / f"{number:09d}.fix"
+            try:
+                raw = path.read_bytes()
+            except FileNotFoundError:
+                break
+            yield number, raw
+            number += 1
+        if revision != self.last_listing:
+            self.last_listing = revision
+            if any(re.fullmatch(r"[0-9]{9}\.fix", p.name) and int(p.stem) > number
+                   for p in self.outbox.iterdir()):
+                # The writer may have published several files during the scan.
+                if not path.exists():
+                    raise ValueError(f"Missing exchange answer {path.name}")
+
+
+def journal_records(path):
+    # Keep a complete final JSON object even if the newline was lost.
+    if path.exists():
+        with path.open("rb+") as file:
+            while True:
+                offset = file.tell()
+                line = file.readline()
+                if not line:
+                    break
+                if not line.endswith(b"\n"):
+                    try:
+                        record = json.loads(line)
+                    except (ValueError, UnicodeDecodeError):
+                        file.truncate(offset)
+                        record = None
+                    else:
+                        file.write(b"\n")
+                    file.flush()
+                    os.fsync(file.fileno())
+                    if record is not None:
+                        yield record
+                    break
+                yield json.loads(line)
+
+
+def append_record(path, record):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as file:
+        file.write(json.dumps(record).encode() + b"\n")
+        file.flush()
+        os.fsync(file.fileno())
+    sync_directory(path.parent)
+
