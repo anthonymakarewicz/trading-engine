@@ -1,0 +1,8 @@
+# Design
+
+Le transport lit et écrit les fichiers des sessions et publie chaque message par renommage. Le codec convertit les octets en une liste ordonnée de champs, ce qui conserve les doublons jusqu’au contrôle. Il calcule la longueur et le checksum sur les octets avec SOH. La session possède les numéros dans chaque direction, les messages en attente et les contrôles du front. L’application exchange associe les identifiants client aux ordres, appelle le moteur et produit les rapports. Côté client, l’adaptateur et le market maker utilisent la même session FIX. Un transport socket remplacera la remise des messages par fichiers.
+
+L’exchange verrouille son dossier, vérifie la configuration du journal, répare sa dernière ligne si elle est incomplète et rejoue les entrées dans un moteur neuf. Il rétablit les compteurs, les ordres et les messages en attente. Il compare chaque réponse déjà publiée avec les octets recalculés, écrit les réponses manquantes, puis republie les données de marché. Un arrêt après la journalisation et avant la réponse est ainsi récupérable.
+
+Le client journalise chaque requête avant envoi et chaque réponse traitée. Au redémarrage il reconstruit ses ordres, le prochain numéro de réponse et les ExecID connus, puis republie sa dernière requête avec les mêmes octets. L’adaptateur choisit le prix au meilleur niveau opposé et gère le re-peg. Les rapports du journal permettent de reconstruire le contenu du fichier de travail. À la fin de l’ordre, l’en-tête transmis au signal contient l’allocation effectivement exécutée. Chaque fill conserve son prix et sa répartition entière par investisseur.
+
